@@ -1,5 +1,4 @@
 import { paintTransitBracket } from './detectionDraw.js';
-import * as Cesium from 'cesium';
 import { governorRequestRender } from '../renderGovernor.js';
 import {
   DETECTION_ENABLE_FADE_MS,
@@ -51,7 +50,7 @@ import {
 } from './detectionPolicy.js';
 import { detectionBracketOpacity } from './detectionPresentation.js';
 import { SurfaceOcclusion } from './detectionOcclusion.js';
-import { SceneOcclusionProbe } from './sceneOcclusionProbe.js';
+import { rendererOf } from '../render/rendererOf.js';
 import {
   createCyberSonarSampler,
   cyberSonarFrameDelay,
@@ -120,6 +119,17 @@ const BRACKET_ALPHA_STEPS = 4;
 const ECHO_ALPHA_STEPS = 8;
 /** Stable per-layer candidate safety cap; independent of density and camera bearing. */
 const LAYER_CANDIDATE_CAP = 2600;
+/**
+ * Layers asked for every contact they draw, never a sample. Their feeds run to
+ * tens of thousands worldwide (vessels up to 50,000), and a layer samples its
+ * whole list before looking at what is in view, so under the cap only one
+ * contact in many on screen got a bracket, and rarely the selected one.
+ */
+const UNCAPPED_CANDIDATE_LAYERS = new Set([
+  'flights',
+  'military',
+  'ais-live-vessels',
+]);
 const LAYER_WEIGHTS = Object.freeze({
   military: 1.4,
   traffic: 1.15,
@@ -204,11 +214,9 @@ export function countFadingRenderEntries(renderEntries) {
   return count;
 }
 // ---------------------------------------------------------------------------
-// Module-level state — singleton lifecycle tied to the Cesium viewer
+// Module-level state — singleton lifecycle tied to the shared overlay host
 // ---------------------------------------------------------------------------
 
-/** @type {Cesium.Viewer|null} */
-let _viewer = null;
 /** @type {number} Current mode index into MODE_LABELS */
 let _mode = MODE_OFF;
 /** @type {HTMLCanvasElement|null} Shared host canvas used for QA diagnostics. */
@@ -271,13 +279,42 @@ let _lastNonOffMode = MODE_BALANCED;
 /** @type {LabelArbiter} Shared stable callout selector. */
 const _labelArbiter = new LabelArbiter();
 /**
+ * A probe that tests nothing: a renderer without an occlusion probe of its
+ * own draws every depth-tested contact's bracket and callout.
+ */
+const NO_OCCLUSION_PROBE = Object.freeze({
+  mode: 'off',
+  maxPerFrame: 0,
+  lastFrameMs: 0,
+  lastFrameTests: 0,
+  beginFrame() {},
+  add: () => false,
+  endFrame() {},
+  reset() {},
+  destroy() {},
+});
+/**
  * Hides the bracket and callout of a depth-tested contact (a street vehicle)
  * that the scene drew something in front of. `_occlusionProbe` asks the GPU
- * about each such contact without waiting for the answer; `_surfaceOcclusion`
- * remembers the answers and decides, every frame, who is drawn.
+ * about each such contact without waiting for the answer (the renderer's
+ * `query.occlusionTest()`, where it has the `occlusionTest` capability);
+ * `_surfaceOcclusion` remembers the answers and decides, every frame, who is
+ * drawn.
  */
-const _occlusionProbe = new SceneOcclusionProbe();
+let _occlusionProbe = NO_OCCLUSION_PROBE;
 const _surfaceOcclusion = new SurfaceOcclusion(_occlusionProbe);
+
+/** Use the occlusion probe of `viewer`'s renderer, or none. */
+function _useOcclusionProbe(viewer) {
+  _occlusionProbe.destroy();
+  const renderer = rendererOf(viewer);
+  _occlusionProbe =
+    (renderer?.capabilities?.has('occlusionTest') &&
+      renderer.query.occlusionTest?.()) ||
+    NO_OCCLUSION_PROBE;
+  _surfaceOcclusion.clear();
+  _surfaceOcclusion.probe = _occlusionProbe;
+}
 /**
  * Keys of callouts the label arbiter still holds for contacts last seen
  * hidden. A key stays here until its contact is seen drawn again or the
@@ -285,6 +322,20 @@ const _surfaceOcclusion = new SurfaceOcclusion(_occlusionProbe);
  * place just because its contact has since left the view.
  */
 const _surfaceSuppressedKeys = new Set();
+/** The paint's candidates, refilled by `_collectDetectableObjects`. */
+const _collected = [];
+/** What each paint asks the layers for, kept rather than made per layer. */
+const _cappedQuery = { mode: '', maxCount: LAYER_CANDIDATE_CAP, seed: 0 };
+const _uncappedQuery = {
+  mode: '',
+  maxCount: Number.POSITIVE_INFINITY,
+  seed: 0,
+};
+/** Per-paint containers, emptied and refilled rather than made per paint. */
+const _selectedIdentities = new Map();
+const _renderIdentities = new Map();
+const _candidateMap = new Map();
+const _renderEntries = [];
 let _surfaceDepthFallbackReported = false;
 let _lastLabelSolveAt = 0;
 let _labelSolveDirty = true;
@@ -311,7 +362,9 @@ let _cockpitModeListener = null;
 /**
  * Initializes detection inside the shared world-overlay host and stores
  * references to data layers. The host owns the canvas and render listener.
- * @param {Cesium.Viewer} viewer - The active Cesium viewer instance.
+ * @param {object} viewer - The host the renderer is bound to. The
+ *   world-overlay host hands each paint its camera; the renderer's occlusion
+ *   probe, where it has one, tests depth-tested contacts.
  * @param {Array} layers - Data layer modules that may implement getDetectableObjects().
  * @param {Function} onModeChange - Callback invoked with the new mode label string on mode changes.
  */
@@ -324,9 +377,9 @@ export function initDetection(viewer, layers, onModeChange) {
   }
   _hostLane?.unregister?.();
   _calloutLane?.unregister?.();
-  _viewer = viewer;
   _layers = layers;
   _onModeChange = onModeChange;
+  _useOcclusionProbe(viewer);
   _debugBanner = detectionDebugRequested(
     typeof window !== 'undefined' ? window.location?.search : '',
   );
@@ -361,6 +414,20 @@ export function initDetection(viewer, layers, onModeChange) {
   console.log('[Detection] Initialized');
 }
 
+/**
+ * Empty the containers kept between paints. They hold the last paint's
+ * contacts (the layers' own objects and the candidates made from them), so
+ * whenever no paint will refill them — detection off, torn down, or a paint
+ * that found nothing — they are emptied rather than keeping those alive.
+ */
+function _releaseKeptPaintState() {
+  _collected.length = 0;
+  _candidateMap.clear();
+  _renderEntries.length = 0;
+  _selectedIdentities.clear();
+  _renderIdentities.clear();
+}
+
 /** Release the host lane and all retained detection runtime state. */
 export function destroyDetection() {
   _clearCyberSonarRenderTimer();
@@ -380,7 +447,6 @@ export function destroyDetection() {
   _calloutLane = null;
   _transitBracketPaths.clear();
   _calloutCount = 0;
-  _viewer = null;
   _layers = [];
   _onModeChange = null;
   _hostCanvas = null;
@@ -392,7 +458,8 @@ export function destroyDetection() {
   _labelArbiter.clear();
   _surfaceOcclusion.clear();
   _surfaceSuppressedKeys.clear();
-  _occlusionProbe.destroy();
+  _releaseKeptPaintState();
+  _useOcclusionProbe(null);
   _lastLabelSolveAt = 0;
   _labelSolveDirty = true;
   _lastDiagnostics = null;
@@ -720,6 +787,7 @@ function _applyModeState() {
     _labelArbiter.clear();
     _surfaceOcclusion.clear();
     _surfaceSuppressedKeys.clear();
+    _releaseKeptPaintState();
     _occlusionProbe.reset();
     _lastLabelSolveAt = 0;
     _labelSolveDirty = true;
@@ -852,23 +920,26 @@ function _paintDetectionLane(frame) {
  */
 function _collectDetectableObjects() {
   const label = MODE_LABELS[_mode];
-  const objects = [];
+  // One array and one options object per cap, refilled on every paint: the
+  // layers hand back their own kept objects, so a paint's collection makes no
+  // garbage of its own.
+  const objects = _collected;
+  objects.length = 0;
+  _cappedQuery.mode = label;
+  _uncappedQuery.mode = label;
 
   for (let i = 0; i < _layers.length; i++) {
     const layer = _layers[i];
     if (typeof layer.getDetectableObjects !== 'function') continue;
     try {
-      const maxCount = ['flights', 'military'].includes(layer.id)
-        ? Number.POSITIVE_INFINITY
-        : LAYER_CANDIDATE_CAP;
-      const items = layer.getDetectableObjects({
-        mode: label,
-        maxCount,
-        seed: 0,
-      });
+      const items = layer.getDetectableObjects(
+        UNCAPPED_CANDIDATE_LAYERS.has(layer.id) ? _uncappedQuery : _cappedQuery,
+      );
       if (items && items.length > 0) {
-        for (const item of items) {
-          item._layerId = layer.id;
+        const layerId = layer.id;
+        for (let j = 0; j < items.length; j++) {
+          const item = items[j];
+          item._layerId = layerId;
           objects.push(item);
         }
       }
@@ -1194,6 +1265,29 @@ function _plateScaleForBackdrop(skyFactor) {
   return 1 + (SKY_PLATE_SCALE - 1) * skyFactor;
 }
 
+/**
+ * The eye's height above the ellipsoid (m) for this paint, from the host
+ * frame (the camera port's pose); undefined when the pose has none.
+ */
+function _eyeHeight(frame) {
+  const height = frame.cameraHeight;
+  return Number.isFinite(height) ? height : undefined;
+}
+
+/**
+ * Give a layer's object its cohort hash, kept on it while its identity holds:
+ * hashing builds strings, and this runs per contact on every solve. Out of
+ * `_drawOverlay`'s own body so the per-contact paint loop stays as small as
+ * the optimizer inlines it.
+ */
+function _stampCohortHash(obj, layerId, sourceId) {
+  if (obj._cohortHashLayer === layerId && obj._cohortHashSource === sourceId)
+    return;
+  obj._cohortHash = stableIdentityHash(layerId, sourceId);
+  obj._cohortHashLayer = layerId;
+  obj._cohortHashSource = sourceId;
+}
+
 /** Materialize one bounded rich-callout candidate for the existing arbiter. */
 function _materializeCandidate(
   obj,
@@ -1220,14 +1314,13 @@ function _materializeCandidate(
   if (placements.length === 0) return null;
   let centerDistance = Number.POSITIVE_INFINITY;
   let keyholeAlpha = 0;
-  for (const placement of placements) {
-    centerDistance = Math.min(
-      centerDistance,
-      Math.hypot(
-        placement.centerX - keyhole.centerX,
-        placement.centerY - keyhole.centerY,
-      ),
-    );
+  for (let i = 0; i < placements.length; i++) {
+    const placement = placements[i];
+    // Not `Math.hypot`: it is variadic and allocates per call, and screen
+    // offsets never approach the overflow range it guards.
+    const dx = placement.centerX - keyhole.centerX;
+    const dy = placement.centerY - keyhole.centerY;
+    centerDistance = Math.min(centerDistance, Math.sqrt(dx * dx + dy * dy));
     keyholeAlpha = Math.max(keyholeAlpha, placement.keyholeAlpha);
   }
   const layerId = obj._layerId || 'unknown';
@@ -1289,12 +1382,15 @@ function _drawOverlay(frame) {
     _labelSolveDirty || now - _lastLabelSolveAt >= LABEL_SOLVE_INTERVAL_MS;
   const calloutOcclusionRects = frame.uiRects;
   const selectedIdentities = shouldSolve
-    ? _labelArbiter.liveIdentities({ includeFading: false, now })
+    ? _labelArbiter.liveIdentities(
+        { includeFading: false, now },
+        _selectedIdentities,
+      )
     : null;
-  const renderIdentities = _labelArbiter.liveIdentities({
-    includeFading: true,
-    now,
-  });
+  const renderIdentities = _labelArbiter.liveIdentities(
+    { includeFading: true, now },
+    _renderIdentities,
+  );
   const objects = _collectDetectableObjects();
   const sampledCount = objects.length;
   if (objects.length === 0) {
@@ -1308,8 +1404,10 @@ function _drawOverlay(frame) {
     // rebuilds the buffer, but this one returns early — and because the
     // callout lane repaints the last solve on frames the sensor lane skips,
     // leaving rows here would strand the final callsigns on screen after the
-    // last data layer is switched off.
+    // last data layer is switched off. The kept containers go with it: no
+    // paint refills them while nothing is detectable.
     _calloutCount = 0;
+    _releaseKeptPaintState();
     _ctx.font = FONT;
     _drawScanlines(width, height, now);
     _drawSparseFocusRing(width, height);
@@ -1318,9 +1416,7 @@ function _drawOverlay(frame) {
       profile: MODE_LABELS[_mode],
       densityPct: _densityPct,
       allocationStrategy: _allocationStrategy,
-      viewScale: viewScaleForAltitude(
-        _viewer?.camera?.positionCartographic?.height,
-      ),
+      viewScale: viewScaleForAltitude(_eyeHeight(frame)),
       candidateCount: 0,
       observationCount: 0,
       visibleCount: 0,
@@ -1363,7 +1459,7 @@ function _drawOverlay(frame) {
   const camPos = frame.cameraPosition;
   // Answers to the occlusion tests started on earlier frames land here.
   _surfaceOcclusion.beginFrame(now);
-  _occlusionProbe.beginFrame(_viewer?.scene, _surfaceOcclusion.now);
+  _occlusionProbe.beginFrame(_surfaceOcclusion.now);
   const keyhole = frame.keyhole;
   // Read the OUTSIDE setting ONCE per paint, from the same module state the
   // host's own keyhole alpha comes from, so a bracket and its callout can never
@@ -1418,7 +1514,8 @@ function _drawOverlay(frame) {
   const bracketOpacityCounts = { full: 0, partial: 0, hidden: 0 };
   const aircraftBracketSectors = { left: 0, front: 0, right: 0 };
   let protectedVisibleCount = 0;
-  const candidateMap = new Map();
+  const candidateMap = _candidateMap;
+  candidateMap.clear();
   const cohortBuilders = shouldSolve ? new Map() : null;
   const demandByLayer = shouldSolve ? new Map() : null;
   let placementBuildCount = 0;
@@ -1450,8 +1547,11 @@ function _drawOverlay(frame) {
     let halfW;
     let halfH;
     if (obj.type === 'AIR') {
+      const dx = camPos.x - obj.position.x;
+      const dy = camPos.y - obj.position.y;
+      const dz = camPos.z - obj.position.z;
       const bscale = nearFarScale(
-        Cesium.Cartesian3.distance(camPos, obj.position),
+        Math.sqrt(dx * dx + dy * dy + dz * dz),
         BILL_NEAR,
         BILL_NEAR_SCALE,
         BILL_FAR,
@@ -1564,7 +1664,7 @@ function _drawOverlay(frame) {
     obj._cohortPriority = _semanticPriority(obj);
     obj._cohortBand =
       admissionAlpha >= 0.999 ? 8 : Math.floor(admissionAlpha * 8);
-    obj._cohortHash = stableIdentityHash(layerId, sourceId);
+    _stampCohortHash(obj, layerId, sourceId);
     obj._candidateScreenX = sx;
     obj._candidateScreenY = sy;
     obj._candidateHalfW = halfW;
@@ -1600,7 +1700,7 @@ function _drawOverlay(frame) {
   // Start this frame's occlusion tests; nothing here waits for them.
   _occlusionProbe.endFrame();
 
-  const altitude = _viewer?.camera?.positionCartographic?.height ?? 1e9;
+  const altitude = _eyeHeight(frame) ?? 1e9;
   const collectiveBudget = labelBudgetFor(altitude, _densityPct);
   const ambientBudget = Math.max(
     0,
@@ -1702,7 +1802,11 @@ function _drawOverlay(frame) {
     _ctx.lineWidth = bracketWidth;
   }
 
-  let renderEntries = _labelArbiter.renderEntries(candidateMap, now);
+  let renderEntries = _labelArbiter.renderEntries(
+    candidateMap,
+    now,
+    _renderEntries,
+  );
   // A callout whose contact has gone behind something goes with it at once:
   // no carry-over to the next solve and no fade painted on the facade.
   if (_surfaceSuppressedKeys.size > 0) {

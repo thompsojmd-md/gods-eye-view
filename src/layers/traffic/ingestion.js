@@ -1,6 +1,6 @@
-import * as Cesium from 'cesium';
 import { requestWithDeadline } from '../../sources/requestDeadline.js';
 import {
+  defaultRoadSource,
   normalizeRoadMode,
   resolveRoadMode,
   roadModesSimulate,
@@ -8,6 +8,7 @@ import {
 } from './roadModes.js';
 import { phaseTiming } from '../../sources/phaseTiming.js';
 import { RoadRequestError, roadRequestError } from './source.js';
+import { viewerRoadSurface } from './surface.js';
 import {
   isUnavailableCapability,
   sourceResponseError,
@@ -167,7 +168,8 @@ export function createIngestion({
       signal?.throwIfAborted();
       if (!Array.isArray(data?.roads))
         throw new Error('Malformed road snapshot');
-      layerState._roadSource = data.roadSource || 'OpenStreetMap';
+      layerState._roadSource =
+        data.roadSource || defaultRoadSource(layerState._roadModes);
       layerState._roadWarning = data.roadWarning || null;
       layerState._roadPartial = Boolean(data.partial);
       return data;
@@ -214,7 +216,8 @@ export function createIngestion({
         },
       );
     }
-    layerState._roadSource = data.roadSource || 'OpenStreetMap';
+    layerState._roadSource =
+      data.roadSource || defaultRoadSource(layerState._roadModes);
     layerState._roadWarning = data.roadWarning || null;
     layerState._roadPartial = Boolean(data.partial);
     return data;
@@ -275,20 +278,13 @@ export function createIngestion({
     layerState._viewHeightEstimate = 0;
     const centerLat = (clamped.south + clamped.north) / 2;
     const centerLon = (clamped.west + clamped.east) / 2;
-    const scene = layerState._viewer?.scene;
-    const location = Cesium.Cartographic.fromDegrees(centerLon, centerLat);
     let estimated = services.ground?.cachedGroundFloor?.(centerLat, centerLon);
-    if (!Number.isFinite(estimated)) {
-      try {
-        estimated = scene?.globe?.show
-          ? scene.globe.getHeight?.(location)
-          : scene?.sampleHeightSupported
-            ? scene.sampleHeight(location, [layerState._pointCollection])
-            : undefined;
-      } catch {
-        /* the local mesh can still be loading */
-      }
-    }
+    // A miss is the local mesh still loading.
+    if (!Number.isFinite(estimated))
+      estimated = viewerRoadSurface(layerState._viewer).loadedHeight({
+        lon: centerLon,
+        lat: centerLat,
+      });
     if (Number.isFinite(estimated) && Math.abs(estimated) <= 9000)
       layerState._viewHeightEstimate = estimated;
 
@@ -357,7 +353,8 @@ export function createIngestion({
       if (data.replace) streamed = parsed;
       else streamed.push(...parsed);
       const revision = ++paintRevision;
-      layerState._roadSource = data.roadSource || 'OpenStreetMap';
+      layerState._roadSource =
+        data.roadSource || defaultRoadSource(layerState._roadModes);
       const snapshot = streamed.slice();
       tilePaint = tilePaint.then(async () => {
         if (

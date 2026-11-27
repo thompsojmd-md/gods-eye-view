@@ -15,17 +15,9 @@ export function createControls({ state: layerState, services, parts, source }) {
     updateInterval: STATUS_POLL_MS,
 
     /**
-     * Kept so camera moves can repaint the row before the next status poll.
-     * @param {object} dataManager DataLayerManager instance.
-     */
-    attachDataManager(dataManager) {
-      layerState._dataManager = dataManager;
-    },
-
-    /**
      * Return a sampled array of detectable station objects for HUD overlay rendering.
      * @param {Object} [options] - Sampling options (maxCount, seed).
-     * @returns {Array<{ position: Cesium.Cartesian3, id: string, type: string, skipLabel: boolean }>}
+     * @returns {Array<{ position: {x: number, y: number, z: number}, id: string, type: string, skipLabel: boolean }>}
      */
     getDetectableObjects(options = {}) {
       return parts.queries.collectDetectableStations(options);

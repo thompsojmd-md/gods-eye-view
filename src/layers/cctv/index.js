@@ -18,8 +18,19 @@ import { createHealth } from './health.js';
 import { createControls } from './controls.js';
 import { createIngestion } from './ingestion.js';
 import { createState } from './state.js';
+import { createDrawSets } from './drawSets.js';
 
-/** Construct one layer with its own scene state and supplied application services. */
+/**
+ * Construct one layer with its own scene state and supplied application services.
+ *
+ * The camera source supplies `getCatalog`, `getHealth`, `getFrameUrl` and
+ * `getMediaUrl`. A source may also set `framesCarryTime: true` when each
+ * response from its frame URLs carries the frame's capture time, in
+ * milliseconds since the epoch, in the `X-CCTV-Frame-Time` header: the CCTV
+ * panel, the camera's card and its bigger view then fetch the frame and show
+ * that time with it. Frames from another origin need the header listed in
+ * `Access-Control-Expose-Headers`. A frame without the header shows no time.
+ */
 export function createCctvLayer({ services, source }) {
   if (
     !['getCatalog', 'getHealth', 'getFrameUrl', 'getMediaUrl'].every(
@@ -30,6 +41,7 @@ export function createCctvLayer({ services, source }) {
   const state = createState({ services });
   const parts = {};
   const context = { state, services, parts, source };
+  parts.drawSets = createDrawSets(context);
   parts.calibration = createCalibration(context);
   parts.testing = createTesting(context);
   parts.projection = createProjection(context);
@@ -111,6 +123,8 @@ export function createCctvLayer({ services, source }) {
       _extractPickedCameraIdForTest:
         parts.testing._extractPickedCameraIdForTest,
       _setCctvCoverageStateForTest: parts.testing._setCctvCoverageStateForTest,
+      _cctvIconsForTest: parts.testing._cctvIconsForTest,
+      _cctvDrawnForTest: parts.testing._cctvDrawnForTest,
       focusCctvRecord: parts.navigation.focusCctvRecord,
       maybeAutoHop: parts.navigation.maybeAutoHop,
       openingCameraId: parts.navigation.openingCameraId,

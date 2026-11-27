@@ -69,12 +69,20 @@ export function createIngestion({ state, services, parts, source }) {
   function removeTrain(key) {
     const entry = state._trains.get(key);
     if (!entry) return;
+    // A first-person view on it loses its subject (cockpitSubject.js); its
+    // feed stays polled until the view lets go, so the train is found again
+    // if the feed lists it again.
+    if (state._cockpitSubjectKey === key) {
+      state._cockpitSubjectKey = null;
+      state._cockpitLostFeedId = entry.feedId;
+    }
     if (state._selectedKey === key) parts.selection.clearSelection();
-    if (entry.marker) state._markers?.remove(entry.marker);
+    parts.rendering.removeMarker(entry);
     entry.marker = null;
     state._moving.delete(entry);
     parts.rendering.cancelWake(entry);
     destroyTrack(entry.track);
+    entry.placement?.forget(key);
     state._trains.delete(key);
     state._revision += 1;
     // A copy it hid may now be the one to draw.
@@ -127,7 +135,7 @@ export function createIngestion({ state, services, parts, source }) {
     if (removed > 0) {
       parts.rendering.syncRenderHold();
       governorRequestRender('rail-evict');
-      state._dataManager?.refreshLayerStats?.();
+      state._panel?.invalidate();
     }
     return removed;
   }
@@ -267,6 +275,8 @@ export function createIngestion({ state, services, parts, source }) {
     const entry = {
       key,
       feedId: feed.id,
+      // A host-supplied placement, if any, draws it while live.
+      placement: services.placement ?? null,
       marker: null,
       category: record.category,
       railMode: record.mode,
@@ -320,7 +330,7 @@ export function createIngestion({ state, services, parts, source }) {
       removeFeedTrains(feed.id);
       status.count = 0;
       parts.rendering.syncRenderHold();
-      state._dataManager?.refreshLayerStats?.();
+      state._panel?.invalidate();
       return;
     }
     status.pollSeq += 1;
@@ -414,7 +424,7 @@ export function createIngestion({ state, services, parts, source }) {
     state._revision += 1;
     parts.rendering.syncRenderHold();
     governorRequestRender('rail-poll');
-    state._dataManager?.refreshLayerStats?.();
+    state._panel?.invalidate();
     parts.controls.notify();
   }
 
@@ -435,7 +445,7 @@ export function createIngestion({ state, services, parts, source }) {
     status.loading = false;
     state._error = status.error;
     sweepAgedTrains(Date.now());
-    state._dataManager?.refreshLayerStats?.();
+    state._panel?.invalidate();
   }
 
   /**

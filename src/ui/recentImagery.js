@@ -17,16 +17,29 @@ import {
   tn,
   translateKnown,
 } from '../i18n/index.js';
-import { createImagerySplit } from './imagerySplit.js';
+import { createImagerySplit, globeSplitTarget } from './imagerySplit.js';
 import RecentImageryReadout from './recentImagery/RecentImageryReadout.vue';
 import {
   PRODUCTS,
   hhmm,
+  nonCrossingBoxes,
   wvsSnapshotUrl,
 } from '../layers/recentImagery/model.js';
 import { displayDay, displayMetres } from '../layers/recentImagery/display.js';
 import { formatQuantity } from './unitLabels.js';
-import { pointerOwnerName } from '../data/pointerOwnerNames.js';
+import { canvasOf, findFrame, findGlobe } from '../render/rendererOf.js';
+import { watchDisplayed } from './displayWatch.js';
+import { onPanelOpening } from './rail/panelContent.js';
+
+/** Layer reads, which change nothing for the readout to show. */
+const LAYER_READS = new Set([
+  'getSnapshot',
+  'takePanelChanges',
+  'subscribe',
+  'setToolHandler',
+]);
+/** Changes a readout shows without a full render. */
+const LIGHT_CHANGES = new Set(['split', 'alpha', 'thumbnail']);
 
 const PANEL_ID = 'recent-imagery-panel';
 const OVERVIEW_MIN_BOX_KM = 25;
@@ -49,7 +62,6 @@ const LAYER_NOTICES = new Set([
 // imageryBoxTool.js); fixed refusals there are msg() text for translateKnown.
 const TOO_LARGE = /^(Box|View) is ([\d,]+) km wide · limit ([\d,]+) km$/;
 const POLAR = /^Imagery stops at ±([\d.]+)° latitude$/;
-const POINTER_BUSY = /^(.+) is using the pointer — close it first$/;
 
 /**
  * The notice line in the UI language: notices and box refusals arrive in
@@ -67,11 +79,6 @@ export function localizeNotice(text) {
         minimumFractionDigits: 2,
         maximumFractionDigits: 2,
       }),
-    });
-  const busy = POINTER_BUSY.exec(text);
-  if (busy)
-    return t('{owner} is using the pointer — close it first', {
-      owner: translateKnown(pointerOwnerName(busy[1])),
     });
   const tooLarge = TOO_LARGE.exec(text);
   if (!tooLarge) return translateKnown(text);
@@ -141,6 +148,20 @@ function coverageText(coverage) {
   return t('unknown');
 }
 
+/** A confirmed-empty side means partial coverage. An unanswered side leaves coverage unknown. */
+function shownCoverage(candidate, box) {
+  const { status, availableBoxes, emptyBoxes } = candidate.thumbnail ?? {};
+  const halves = nonCrossingBoxes(box).length;
+  if (emptyBoxes?.length && emptyBoxes.length < halves) return 'partial';
+  if (
+    status !== 'present' ||
+    !Array.isArray(availableBoxes) ||
+    availableBoxes.length >= halves
+  )
+    return candidate.coverage;
+  return 'unknown';
+}
+
 function cloudText(candidate) {
   if (candidate.thumbnail?.status === 'empty') return t('no imagery');
   if (!candidate.cloud) return t('cloud unknown');
@@ -195,7 +216,7 @@ function revealCard(scroller, card) {
 /**
  * Mount the readout into the panel body.
  * @param {{ container: HTMLElement, layer: object, viewer?: object, tool?: object, createSplit?: Function, fetchImpl?: typeof fetch, createObjectUrl?: Function, revokeObjectUrl?: Function, requestRender?: Function }} deps
- * @returns {{ root: HTMLElement, exportImage: (slot?: 'a' | 'b') => Promise<boolean>, destroy: () => void } | null}
+ * @returns {{ root: HTMLElement, exportImage: (slot?: 'a' | 'b') => Promise<boolean>, update: () => void, destroy: () => void } | null}
  */
 export function createRecentImageryPanel({
   container,
@@ -206,10 +227,27 @@ export function createRecentImageryPanel({
   fetchImpl = globalThis.fetch?.bind(globalThis),
   createObjectUrl = (blob) => URL.createObjectURL(blob),
   revokeObjectUrl = (url) => URL.revokeObjectURL(url),
-  requestRender = () => viewer?.scene?.requestRender?.(),
+  requestRender = () => findFrame(viewer)?.requestRender('recent-imagery'),
 } = {}) {
   const document = container?.ownerDocument;
   if (!document?.createElement || !layer) return null;
+  // The readout follows the layer through the layer panel, which calls
+  // `update` on its next frame after the layer invalidates it. The readout's
+  // own actions show at once: each layer call it makes applies what the call
+  // changed before the handler goes on (a key moves the focus, then scrolls
+  // to it).
+  const source = layer;
+  layer = new Proxy(source, {
+    get(target, key) {
+      const value = target[key];
+      if (typeof value !== 'function' || LAYER_READS.has(key)) return value;
+      return (...args) => {
+        const result = value.apply(target, args);
+        applyChanges();
+        return result;
+      };
+    },
+  });
   const panel = document.getElementById?.(PANEL_ID) || null;
   const count = document.getElementById?.(`${PANEL_ID}-count`) || null;
 
@@ -234,10 +272,29 @@ export function createRecentImageryPanel({
   // Days whose thumbnail has been shown: their image stays, hidden when gone.
   const imaged = new Set();
 
+  // The body is not painted while it is not displayed (the panel collapsed or
+  // hidden); it is painted once when it is displayed again: at once when the
+  // panel is shown open, otherwise when a ResizeObserver reports it.
+  let owed = false;
+  const body = watchDisplayed(container, () => {
+    if (owed) render();
+  });
+  const offOpening = onPanelOpening(panel, ({ displayedOnly = false } = {}) => {
+    if (!owed) return;
+    if (displayedOnly && !(container.getClientRects?.().length > 0)) return;
+    body.assumeShown();
+    render();
+  });
+
   // The readout patches synchronously, so it can be measured at once. Once
   // destroyed nothing paints: a late export would mount it again.
-  const paint = () =>
-    !destroyed &&
+  const paint = ({ force = false } = {}) => {
+    if (destroyed) return;
+    if (!force && !body.shown()) {
+      owed = true;
+      return;
+    }
+    owed = false;
     renderVue(
       h(RecentImageryReadout, {
         view: buildView(),
@@ -247,7 +304,8 @@ export function createRecentImageryPanel({
       }),
       container,
     );
-  paint();
+  };
+  paint({ force: true });
   const root = container.lastElementChild;
   const strip = root.querySelector('#ri-strip');
   const zoomIn = root.querySelector('#ri-zoom-in');
@@ -522,6 +580,9 @@ export function createRecentImageryPanel({
 
   function exportsView() {
     const ab = snapshot.mode === 'ab';
+    const crossing = Boolean(
+      snapshot.box && snapshot.box.west > snapshot.box.east,
+    );
     return [
       {
         id: 'export',
@@ -531,10 +592,12 @@ export function createRecentImageryPanel({
           label: ab
             ? t('EXPORT {slot}', { slot: slotId.toUpperCase() })
             : t('EXPORT'),
-          title: ab
-            ? t('Download {slot} as a PNG', { slot: slotId.toUpperCase() })
-            : t('Download the image as a PNG'),
-          disabled: !exportTarget(slotId) || exporting.has(slotId),
+          title: crossing
+            ? t('Select one side of the dateline')
+            : ab
+              ? t('Download {slot} as a PNG', { slot: slotId.toUpperCase() })
+              : t('Download the image as a PNG'),
+          disabled: crossing || !exportTarget(slotId) || exporting.has(slotId),
           reserved: slotId === 'b' ? !ab : undefined,
           onClick: () => void exportImage(slotId),
         })),
@@ -572,7 +635,9 @@ export function createRecentImageryPanel({
           }),
         );
       times.push(
-        t('Coverage {coverage}', { coverage: coverageText(focus.coverage) }),
+        t('Coverage {coverage}', {
+          coverage: coverageText(shownCoverage(focus, snapshot.box)),
+        }),
       );
       lines.push({ id: 'acquired', text: times.join(' · ') });
       (focus.granules || []).forEach((granule, index) => {
@@ -702,7 +767,7 @@ export function createRecentImageryPanel({
     }
     if (!live || split || destroyed) return;
     split = createSplit({
-      scene: viewer?.scene,
+      scene: globeSplitTarget(findGlobe(viewer)),
       initialValue: snapshot.split,
       id: 'recent-imagery-split-line',
       handleClass: 'recent-imagery-split-handle',
@@ -723,7 +788,7 @@ export function createRecentImageryPanel({
           right: rightPercent,
         }),
       getViewportWidth: () =>
-        Number(viewer?.scene?.canvas?.clientWidth) ||
+        Number(canvasOf(viewer)?.clientWidth) ||
         Number(document.documentElement?.clientWidth) ||
         0,
       onChange: (value) => layer.setSplit(value),
@@ -754,7 +819,10 @@ export function createRecentImageryPanel({
     // The strip a full render showed: thumbnails for it take the short path.
     stripKeys = snapshot.candidates.map((candidate) => candidate.key).join('|');
     preserveScroll(() => {
+      const wasHidden = Boolean(panel?.hidden);
       renderPanel();
+      // A render that shows the panel displays its body before a size report.
+      if (wasHidden && panel && !panel.hidden) body.assumeShown();
       paint();
       renderSplit();
       reportVisibleRange();
@@ -925,25 +993,33 @@ export function createRecentImageryPanel({
   layer.setToolHandler?.(() => {
     if (tool?.isActive()) tool.cancel('layer');
   });
-  const unsubscribe = layer.subscribe((next, reason) => {
+  /**
+   * Show what the layer changed since the readout last looked: the divider's
+   * place, the opacity or a thumbnail without a full render, anything else
+   * with one.
+   */
+  function applyChanges() {
     if (destroyed) return;
-    snapshot = next || layer.getSnapshot();
-    if (reason === 'split') {
-      split?.setValue(snapshot.split);
-    } else if (reason === 'alpha') {
-      preserveScroll(paint);
-    } else if (
-      reason === 'thumbnail' &&
-      snapshot.candidates.map((candidate) => candidate.key).join('|') ===
-        stripKeys
-    ) {
-      // A probe that emptied a day hides its card; only an unchanged strip
-      // takes this in-place path, without the divider or visible range.
-      preserveScroll(paint);
-    } else {
+    const changes =
+      typeof source.takePanelChanges === 'function'
+        ? source.takePanelChanges()
+        : new Set(['state']);
+    if (!changes?.size) return;
+    snapshot = source.getSnapshot();
+    if (changes.has('split')) split?.setValue(snapshot.split);
+    const keys = snapshot.candidates
+      .map((candidate) => candidate.key)
+      .join('|');
+    if (
+      [...changes].some((change) => !LIGHT_CHANGES.has(change)) ||
+      (changes.has('thumbnail') && keys !== stripKeys)
+    )
       render();
-    }
-  });
+    // A probe that emptied a day hides its card; only an unchanged strip
+    // takes this in-place path, without the divider or visible range.
+    else if (changes.has('alpha') || changes.has('thumbnail'))
+      preserveScroll(paint);
+  }
   // The readout's text is translated here; show it again in a new locale.
   const offLocale = onLocaleChange(render);
   render();
@@ -951,10 +1027,12 @@ export function createRecentImageryPanel({
   return {
     root,
     exportImage,
+    update: applyChanges,
     destroy() {
       if (destroyed) return;
       destroyed = true;
-      unsubscribe();
+      body.disconnect();
+      offOpening();
       offLocale();
       layer.setToolHandler?.(null);
       split?.destroy();

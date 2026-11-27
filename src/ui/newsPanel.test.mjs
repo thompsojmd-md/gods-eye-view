@@ -1,7 +1,11 @@
 import '../testSupport/registerDom.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { nextTick } from 'vue';
+import { setLocale } from '../i18n/index.js';
 import { createNewsPanel } from './newsPanel.js';
+import { installFakeResizeObserver } from '../testSupport/fakeResizeObserver.mjs';
+import { flushPanelContent } from './rail/panelContent.js';
 import {
   NEWS_CATEGORIES,
   NEWS_SEVERITY,
@@ -156,13 +160,51 @@ test('the panel shows the last 24 h as event cards and opens once', () => {
   assert.equal(img.getAttribute('referrerpolicy'), 'no-referrer');
   assert.equal(first.querySelector('.news-card__credit').textContent, 'A');
   // A lone report has no picture.
-  assert.equal(second.querySelector('.news-card__thumb'), null);
+  assert.equal(second.querySelector('.news-card__thumb') === null, true);
   // A later update does not reopen a panel the reader collapsed.
   panel.classList.add('collapsed');
   news.update(view());
   assert.equal(opened(), 1);
   news.destroy();
   assert.equal(panel.hidden, true);
+});
+
+test('a feed body that is not displayed is not repainted, and repaints once, current, when it is', () => {
+  const sizes = installFakeResizeObserver();
+  try {
+    const { news, panel } = fixture();
+    const body = document.getElementById('news-panel-body');
+    const cards = () => panel.querySelectorAll('.news-readout__feed .news-card');
+    sizes.report(body, 0, 0);
+    news.update(view());
+    assert.equal(cards().length, 0, 'not painted while collapsed');
+    assert.equal(panel.hidden, false);
+    assert.equal(document.getElementById('news-panel-count').textContent, '2');
+    sizes.report(body, 280, 400);
+    assert.equal(cards().length, 2, 'painted when displayed');
+    const [observer] = sizes.watching(body);
+    news.destroy();
+    assert.equal(observer.disconnected, true);
+  } finally {
+    sizes.restore();
+  }
+});
+
+test('presenting the panel open paints the owed feed at once', () => {
+  const sizes = installFakeResizeObserver();
+  try {
+    const { news, panel } = fixture();
+    const body = document.getElementById('news-panel-body');
+    const cards = () => panel.querySelectorAll('.news-readout__feed .news-card');
+    sizes.report(body, 0, 0);
+    news.update(view());
+    assert.equal(cards().length, 0);
+    flushPanelContent(panel);
+    assert.equal(cards().length, 2);
+    news.destroy();
+  } finally {
+    sizes.restore();
+  }
 });
 
 test('a card click flies there; open, it links the source and closes', () => {
@@ -192,8 +234,8 @@ test('a card click flies there; open, it links the source and closes', () => {
 test('filters, the Local section and empty or failed reads', () => {
   const { news, panel, calls } = fixture();
   news.update(view());
-  assert.equal(panel.querySelector('[aria-label="Local"]'), null);
-  assert.equal(panel.querySelector('.news-toggle'), null);
+  assert.equal(panel.querySelector('[aria-label="Local"]') === null, true);
+  assert.equal(panel.querySelector('.news-toggle') === null, true);
   const severity = panel.querySelector('select[aria-label="Severity"]');
   assert.equal(severity.value, '2');
   severity.value = '3';
@@ -214,7 +256,7 @@ test('filters, the Local section and empty or failed reads', () => {
     panel.textContent,
     /No news matches these filters in the last 24 h/,
   );
-  assert.equal(panel.querySelector('.news-readout__footer button'), null);
+  assert.equal(panel.querySelector('.news-readout__footer button') === null, true);
 
   // Local: no hotspot chips or severity floor, and its own empty states.
   const localView = (inView) =>
@@ -225,9 +267,9 @@ test('filters, the Local section and empty or failed reads', () => {
   news.update(localView({ active: false }));
   const section = panel.querySelector('[aria-label="Local"]');
   assert.match(section.textContent, /Zoom in to see local news/);
-  assert.equal(panel.querySelector('[data-chip-id="ua-ru-war"]'), null);
-  assert.equal(panel.querySelector('select[aria-label="Severity"]'), null);
-  assert.equal(panel.querySelector('[aria-label="Latest news"]'), null);
+  assert.equal(panel.querySelector('[data-chip-id="ua-ru-war"]') === null, true);
+  assert.equal(panel.querySelector('select[aria-label="Severity"]') === null, true);
+  assert.equal(panel.querySelector('[aria-label="Latest news"]') === null, true);
   assert.equal(document.getElementById('news-panel-count').textContent, '0');
   news.update(
     localView({ active: true, items: [feedCardView(report('near'), NOW)] }),
@@ -320,7 +362,7 @@ test('a card credits the service its report came through', () => {
     credited.querySelector('.news-card__via').textContent,
     'via GDELT Project',
   );
-  assert.equal(own.querySelector('.news-card__via'), null);
+  assert.equal(own.querySelector('.news-card__via') === null, true);
   news.destroy();
 });
 
@@ -370,7 +412,7 @@ test('scrolling to the end asks once per page, again after a filter change or a 
 test('the window choice offers shorter windows; the longest is the server window', () => {
   const { news, panel, calls } = fixture();
   news.update(view({ windowHours: 12, windowChoices: [12, 6, 3, 1] }));
-  assert.equal(panel.querySelector('.news-readout__window'), null);
+  assert.equal(panel.querySelector('.news-readout__window') === null, true);
   const choice = panel.querySelector('select[aria-label="Time window"]');
   assert.deepEqual(
     [...choice.options].map((option) => option.textContent),
@@ -385,6 +427,54 @@ test('the window choice offers shorter windows; the longest is the server window
   assert.deepEqual(calls.at(-1)[1], { filters: { hours: null } });
 });
 
+test('the time window agrees with its number of hours', (t) => {
+  t.after(() => setLocale('en'));
+  setLocale('es');
+  const { news, panel } = fixture();
+  news.update(view({ windowHours: 24, windowChoices: [24, 12, 6, 3, 1] }));
+  const choice = panel.querySelector(
+    'select.news-readout__window-choice, .news-readout__window-choice select',
+  );
+  assert.deepEqual(
+    [...choice.options].map((option) => option.textContent),
+    ['Últimas 24 h', 'Últimas 12 h', 'Últimas 6 h', 'Últimas 3 h', 'Última 1 h'],
+  );
+  news.update(view({ windowHours: 1, items: [], hasMore: false }));
+  assert.equal(
+    panel.querySelector('.news-readout__window').textContent,
+    'Última 1 h',
+  );
+  assert.equal(
+    panel.querySelector('.news-readout').getAttribute('aria-label'),
+    'Noticias de la última 1 hora',
+  );
+  assert.match(
+    panel.textContent,
+    /En la última 1 h no hay noticias que coincidan con estos filtros/,
+  );
+  setLocale('ru');
+  news.update(view({ windowHours: 1, items: [], hasMore: false }));
+  assert.equal(
+    panel.querySelector('.news-readout').getAttribute('aria-label'),
+    'Новости за последний 1 час',
+  );
+  news.update(view({ windowHours: 12, items: [], hasMore: false }));
+  assert.equal(
+    panel.querySelector('.news-readout').getAttribute('aria-label'),
+    'Новости за последние 12 часов',
+  );
+  news.destroy();
+});
+
+test('the Latest news heading agrees with the news it heads (fr)', (t) => {
+  t.after(() => setLocale('en'));
+  setLocale('fr');
+  const { news, panel } = fixture();
+  news.update(view());
+  assert.equal(panel.querySelector('.news-readout__head').textContent, 'Dernières');
+  news.destroy();
+});
+
 test('the panel names the window the server serves', () => {
   const { news, panel } = fixture();
   news.update(view({ windowHours: 12 }));
@@ -394,7 +484,7 @@ test('the panel names the window the server serves', () => {
   );
 });
 
-test('a clip waits behind its picture and plays, on request, in the open card', () => {
+test('a clip waits behind its picture and plays, on request, in the open card', async () => {
   const { news, panel } = fixture();
   const clipped = report('clip', {
     event: {
@@ -410,7 +500,7 @@ test('a clip waits behind its picture and plays, on request, in the open card', 
   news.update(view({ items: [feedCardView(clipped, NOW)] }));
   const card = panel.querySelector('.news-card');
   assert.equal(card.querySelector('.news-card__play').textContent, '▶');
-  assert.equal(card.querySelector('video'), null);
+  assert.equal(card.querySelector('video') === null, true);
   news.update(
     view({
       items: [feedCardView(clipped, NOW)],
@@ -428,14 +518,10 @@ test('a clip waits behind its picture and plays, on request, in the open card', 
   );
   assert.equal(video.getAttribute('preload'), 'none');
   assert.ok(video.hasAttribute('controls'));
-  // An expired link leaves the card without the clip.
+  // An expired link leaves the card without the clip; the card drops it
+  // itself, on Vue's next tick, with no new view from the layer.
   video.dispatchEvent(new Event('error'));
-  news.update(
-    view({
-      items: [feedCardView(clipped, NOW)],
-      selected: feedCardView(clipped, NOW),
-    }),
-  );
-  assert.equal(panel.querySelector('.news-card.is-open video'), null);
+  await nextTick();
+  assert.equal(panel.querySelector('.news-card.is-open video') === null, true);
   news.destroy();
 });
